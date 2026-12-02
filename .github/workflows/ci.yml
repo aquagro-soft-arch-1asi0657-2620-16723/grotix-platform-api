@@ -1,9 +1,15 @@
-name: Backend CI
+name: Backend CI and Azure App Service deploy
 on:
   push:
     branches: [main, develop, 'feature/**', 'release/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      deploy_to_appservice:
+        description: Deploy backend APIs to Azure App Service production
+        required: true
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -37,3 +43,80 @@ jobs:
           name: test-results
           path: '**/TestResults/*.trx'
           if-no-files-found: ignore
+  validate-appservice-settings:
+    needs: build-and-test
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_AZURE_APP_SERVICE_DEPLOY == 'true') || (github.event_name == 'workflow_dispatch' && inputs.deploy_to_appservice == true) }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Check all App Service names and publish profiles
+        shell: bash
+        env:
+          GATEWAY_NAME: ${{ vars.AZURE_WEBAPP_GATEWAY_NAME }}
+          GATEWAY_PROFILE: ${{ secrets.AZURE_WEBAPP_GATEWAY_PUBLISH_PROFILE }}
+          PROFILES_NAME: ${{ vars.AZURE_WEBAPP_PROFILES_NAME }}
+          PROFILES_PROFILE: ${{ secrets.AZURE_WEBAPP_PROFILES_PUBLISH_PROFILE }}
+          CULTIVATION_NAME: ${{ vars.AZURE_WEBAPP_CULTIVATION_NAME }}
+          CULTIVATION_PROFILE: ${{ secrets.AZURE_WEBAPP_CULTIVATION_PUBLISH_PROFILE }}
+          TELEMETRY_NAME: ${{ vars.AZURE_WEBAPP_TELEMETRY_NAME }}
+          TELEMETRY_PROFILE: ${{ secrets.AZURE_WEBAPP_TELEMETRY_PUBLISH_PROFILE }}
+          HARDWARE_NAME: ${{ vars.AZURE_WEBAPP_HARDWARE_NAME }}
+          HARDWARE_PROFILE: ${{ secrets.AZURE_WEBAPP_HARDWARE_PUBLISH_PROFILE }}
+          IRRIGATION_NAME: ${{ vars.AZURE_WEBAPP_IRRIGATION_NAME }}
+          IRRIGATION_PROFILE: ${{ secrets.AZURE_WEBAPP_IRRIGATION_PUBLISH_PROFILE }}
+        run: |
+          test -n "$GATEWAY_NAME" && test -n "$GATEWAY_PROFILE" || { echo 'Missing Gateway App Service settings'; exit 1; }
+          test -n "$PROFILES_NAME" && test -n "$PROFILES_PROFILE" || { echo 'Missing Profiles App Service settings'; exit 1; }
+          test -n "$CULTIVATION_NAME" && test -n "$CULTIVATION_PROFILE" || { echo 'Missing CultivationArea App Service settings'; exit 1; }
+          test -n "$TELEMETRY_NAME" && test -n "$TELEMETRY_PROFILE" || { echo 'Missing Telemetry App Service settings'; exit 1; }
+          test -n "$HARDWARE_NAME" && test -n "$HARDWARE_PROFILE" || { echo 'Missing HardwareDevice App Service settings'; exit 1; }
+          test -n "$IRRIGATION_NAME" && test -n "$IRRIGATION_PROFILE" || { echo 'Missing IrrigationCycle App Service settings'; exit 1; }
+  deploy-app-services:
+    name: Deploy ${{ matrix.service }} to Azure App Service
+    needs: [build-and-test, validate-appservice-settings]
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_AZURE_APP_SERVICE_DEPLOY == 'true') || (github.event_name == 'workflow_dispatch' && inputs.deploy_to_appservice == true) }}
+    runs-on: ubuntu-latest
+    environment: production
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: Gateway
+            project: src/Gateway.Api/Gateway.Api.csproj
+            app_name_variable: AZURE_WEBAPP_GATEWAY_NAME
+            publish_profile_secret: AZURE_WEBAPP_GATEWAY_PUBLISH_PROFILE
+          - service: Profiles
+            project: src/Profiles.Api/Profiles.Api.csproj
+            app_name_variable: AZURE_WEBAPP_PROFILES_NAME
+            publish_profile_secret: AZURE_WEBAPP_PROFILES_PUBLISH_PROFILE
+          - service: CultivationArea
+            project: src/CultivationArea.Api/CultivationArea.Api.csproj
+            app_name_variable: AZURE_WEBAPP_CULTIVATION_NAME
+            publish_profile_secret: AZURE_WEBAPP_CULTIVATION_PUBLISH_PROFILE
+          - service: Telemetry
+            project: src/Telemetry.Api/Telemetry.Api.csproj
+            app_name_variable: AZURE_WEBAPP_TELEMETRY_NAME
+            publish_profile_secret: AZURE_WEBAPP_TELEMETRY_PUBLISH_PROFILE
+          - service: HardwareDevice
+            project: src/HardwareDevice.Api/HardwareDevice.Api.csproj
+            app_name_variable: AZURE_WEBAPP_HARDWARE_NAME
+            publish_profile_secret: AZURE_WEBAPP_HARDWARE_PUBLISH_PROFILE
+          - service: IrrigationCycle
+            project: src/IrrigationCycle.Api/IrrigationCycle.Api.csproj
+            app_name_variable: AZURE_WEBAPP_IRRIGATION_NAME
+            publish_profile_secret: AZURE_WEBAPP_IRRIGATION_PUBLISH_PROFILE
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Configure .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish ${{ matrix.service }}
+        run: dotnet publish '${{ matrix.project }}' --configuration Release --output "$RUNNER_TEMP/publish"
+      - name: Deploy ${{ matrix.service }}
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars[matrix.app_name_variable] }}
+          publish-profile: ${{ secrets[matrix.publish_profile_secret] }}
+          package: ${{ runner.temp }}/publish
